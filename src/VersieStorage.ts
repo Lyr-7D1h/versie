@@ -1,21 +1,18 @@
 import { AsyncResult, Result } from 'typescript-result'
 import { ZodError } from 'zod'
-import { Bookmark, bookmarkSchema, BookmarkJson } from './Bookmark'
+import { Bookmark, BookmarkJson, bookmarkSchema } from './Bookmark'
+import { ChangeSet } from './ChangeSet'
+import { Commit, CommitHash, MetaData } from './Commit'
+import { Storage, StorageCommitData } from './Storage'
+import { Tree } from './Tree'
 import {
-  Commit,
-  CommitHash,
-  BlobHash,
-  MetaData,
-  commitSchema,
-  CommitJson,
-  MetaJsonOf,
-} from './Commit'
-import { Storage } from './Storage'
-import {
+  BlobNotFoundError,
   BookmarkAlreadyExistsError,
   BookmarkNotFoundError,
   DeltizingError,
 } from './VersieError'
+
+export type Data = Map<string, string>
 
 export class StorageError extends Error {
   readonly type = 'storage-error'
@@ -41,26 +38,22 @@ export class ParseError extends Error {
 }
 
 export type VersieStorageError =
+  | ParseError
   | StorageError
   | DeltizingError
+  | BlobNotFoundError
   | BookmarkNotFoundError
   | BookmarkAlreadyExistsError
 
-/**
- * Parses serialized metadata into its strongly typed in-memory representation.
- */
-export type ParseMetadata<M extends MetaData> = (metadata: MetaJsonOf<M>) => M
-
-/** VCS Storage wrapper for parsing and error handling of storage data */
+/** VCS Storage wrapper for error handling of storage data */
 export class VersieStorage<M extends MetaData> {
-  constructor(
-    private readonly storage: Storage<M>,
-    private readonly parseMetadata: ParseMetadata<M>,
-  ) {}
+  constructor(private readonly storage: Storage<M>) {}
 
   private toStorageError(error: unknown): VersieStorageError {
+    if (error instanceof ParseError) return error
     if (error instanceof StorageError) return error
     if (error instanceof DeltizingError) return error
+    if (error instanceof BlobNotFoundError) return error
     if (error instanceof BookmarkAlreadyExistsError) return error
     if (error instanceof BookmarkNotFoundError) return error
     if (error instanceof Error) return new StorageError(error)
@@ -93,47 +86,37 @@ export class VersieStorage<M extends MetaData> {
     hash: CommitHash,
   ): AsyncResult<Commit<M> | null, ParseError | VersieStorageError> {
     return Result.fromAsync(async () => {
-      let raw: CommitJson | null
       try {
-        raw = await this.storage.getCommit(hash)
+        return Result.ok(await this.storage.getCommit(hash))
       } catch (error) {
         return Result.error(this.toStorageError(error))
       }
-
-      if (raw === null) return Result.ok(null)
-
-      const parsed = commitSchema.safeParse(raw)
-      if (!parsed.success) return Result.error(new ParseError(parsed.error))
-
-      const metadata = this.parseMetadata(parsed.data.metadata as MetaJsonOf<M>)
-
-      return Result.ok(
-        new Commit(
-          hash,
-          parsed.data.blob,
-          parsed.data.createdOn,
-          metadata,
-          parsed.data.parent,
-        ),
-      )
     })
   }
 
-  getCommitData(
-    hash: BlobHash,
-  ): AsyncResult<string | null, VersieStorageError> {
+  getCommitData(tree: Tree): AsyncResult<Data, VersieStorageError> {
     return Result.fromAsync(async () => {
+      let data: StorageCommitData | null
       try {
-        return Result.ok(await this.storage.getCommitData(hash))
+        data = await this.storage.getCommitData(tree)
       } catch (error) {
         return Result.error(this.toStorageError(error))
       }
+
+      for (const [path, hash] of tree) {
+        const value = data.get(path)
+        if (value === undefined || value === null) {
+          return Result.error(new BlobNotFoundError(hash))
+        }
+      }
+
+      return Result.ok(data as Data)
     })
   }
 
   setCommit(
     commit: Commit<M>,
-    data: string,
+    data: ChangeSet,
   ): AsyncResult<void, VersieStorageError> {
     return Result.fromAsync(async () => {
       try {
@@ -167,32 +150,11 @@ export class VersieStorage<M extends MetaData> {
 
   getAllCommits(): AsyncResult<Commit<M>[], ParseError | VersieStorageError> {
     return Result.fromAsync(async () => {
-      let rawList: Awaited<ReturnType<Storage<M>['getAllCommits']>>
       try {
-        rawList = await this.storage.getAllCommits()
+        return Result.ok(await this.storage.getAllCommits())
       } catch (error) {
         return Result.error(this.toStorageError(error))
       }
-
-      const commits: Commit<M>[] = []
-      for (const raw of rawList) {
-        const parsed = commitSchema.safeParse(raw)
-        if (!parsed.success) return Result.error(new ParseError(parsed.error))
-
-        const metadata = this.parseMetadata(
-          parsed.data.metadata as MetaJsonOf<M>,
-        )
-
-        commits.push(
-          await Commit.create(
-            parsed.data.blob,
-            parsed.data.createdOn,
-            metadata,
-            parsed.data.parent,
-          ),
-        )
-      }
-      return Result.ok(commits)
     })
   }
 }

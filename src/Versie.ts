@@ -1,9 +1,10 @@
 import { AsyncResult, Result } from 'typescript-result'
 import { Bookmark } from './Bookmark'
 import { Bookmarks } from './Bookmarks'
-import { BlobHash, Commit, CommitHash, MetaData } from './Commit'
-import { Sha256Hash } from './Sha256Hash'
-import { Storage } from './Storage'
+import { ChangeSet } from './ChangeSet'
+import { Commit, CommitHash, MetaData } from './Commit'
+import { Storage, StorageCommitData } from './Storage'
+import { Tree } from './Tree'
 import {
   BlobNotFoundError,
   BookmarkAlreadyExistsError,
@@ -14,7 +15,6 @@ import {
 } from './VersieError'
 import {
   ParseError,
-  ParseMetadata,
   StorageError,
   VersieStorage,
   VersieStorageError,
@@ -22,7 +22,7 @@ import {
 
 export type Checkout<M extends MetaData> = {
   commit: Commit<M>
-  data: string
+  data: StorageCommitData
 }
 
 export type HistoryItem<M extends MetaData> = {
@@ -35,11 +35,8 @@ export type HistoryItem<M extends MetaData> = {
  * Version Control Software designed for web environments
  * */
 export class Versie<M extends MetaData> {
-  static async create<M extends MetaData>(
-    storage: Storage<M>,
-    parseMetadata: ParseMetadata<M>,
-  ) {
-    const vcsStorage = new VersieStorage(storage, parseMetadata)
+  static async create<M extends MetaData>(storage: Storage<M>) {
+    const vcsStorage = new VersieStorage(storage)
     const bookmarks = new Bookmarks()
     const res = await vcsStorage.getAllBookmarks()
     if (!res.ok) return res
@@ -48,27 +45,40 @@ export class Versie<M extends MetaData> {
     return Result.ok(new Versie<M>(vcsStorage, bookmarks))
   }
 
-  private _head: Commit<M> | null = null
   private constructor(
     private readonly storage: VersieStorage<M>,
     private readonly _bookmarks: Bookmarks,
   ) {}
 
+  private _headHash: CommitHash | null = null
+  async headHash() {
+    if (!this._head) return null
+    if (this._headHash) return this._headHash
+    const hash = await this._head.hash()
+    this._headHash = hash
+    return hash
+  }
+
+  private _head: Commit<M> | null = null
+  /** Set the head commit */
+  private _setHead(head: Commit<M> | null) {
+    this._head = head
+    this._headHash = null
+  }
   get head() {
     return this._head
   }
-
   /** Set head to point to a commit */
   setHead(hash: CommitHash | null) {
     return Result.fromAsync(async () => {
       if (hash === null) {
-        this._head = null
+        this._setHead(null)
         return Result.ok()
       }
       const res = await this.getCommit(hash)
       if (!res.ok) return res
       if (res.value === null) return Result.error(new CommitNotFoundError(hash))
-      this._head = res.value
+      this._setHead(res.value)
       return Result.ok()
     })
   }
@@ -187,12 +197,13 @@ export class Versie<M extends MetaData> {
     start?: Commit<M>,
   ): AsyncResult<HistoryItem<M>[], ParseError | VersieStorageError> {
     return Result.fromAsync(async () => {
-      /** PERF: Make more efficient by querying commits by same author around that time and caching those commits */
+      /** TODO(perf): Make more efficient by querying commits by same author around that time and caching those commits */
       let next: Commit<M> | null = start ?? this._head
       const history: HistoryItem<M>[] = []
       for (let i = 0; i < n; i++) {
         if (next === null) break
-        const bookmarks = this._bookmarks.bookmarkLookup(next.hash) ?? []
+        const bookmarks =
+          this._bookmarks.bookmarkLookup(await next.hash()) ?? []
         history.push({ commit: next, bookmarks })
 
         if (typeof next.parent === 'undefined') break
@@ -213,8 +224,8 @@ export class Versie<M extends MetaData> {
     return this.storage.getCommit(hash)
   }
 
-  getCommitData(blob: BlobHash) {
-    return this.storage.getCommitData(blob)
+  getCommitData(tree: Tree) {
+    return this.storage.getCommitData(tree)
   }
 
   /**
@@ -231,41 +242,43 @@ export class Versie<M extends MetaData> {
    * */
   commit(
     /** The value to be stored and comitted */
-    data: string,
+    changes: ChangeSet,
     /** Metadata related to this commit */
     metadata: M,
-  ): AsyncResult<
-    Commit<M> | null,
-    | BookmarkNotFoundError
-    | StorageError
-    | BookmarkAlreadyExistsError
-    | DeltizingError
-    | BlobNotFoundError
-  > {
+  ) {
+    //: AsyncResult<
+    // Commit<M> | null,
+    // | BookmarkNotFoundError
+    // | StorageError
+    // | BookmarkAlreadyExistsError
+    // | DeltizingError
+    // | BlobNotFoundError
+    // >
     return Result.fromAsync(async () => {
-      const blob = (await Sha256Hash.fromString(data)) as BlobHash
+      const tree = await changes.toTree()
       // don't commit if nothing changed
       if (
         this._head &&
-        blob.compare(this._head.blob) &&
-        (this._head.metadata && metadata
-          ? this._head.metadata.compare(metadata)
-          : true)
+        tree.compare(this._head.tree) &&
+        ((this._head.metadata === undefined && metadata === undefined) ||
+          (this._head.metadata !== undefined &&
+            metadata !== undefined &&
+            this._head.metadata.compare(metadata)))
       ) {
         return Result.ok(null)
       }
 
-      const commit = await Commit.create(
-        blob,
+      const commit = new Commit(
         new Date(),
         metadata,
-        this._head ? this._head.hash : undefined,
+        tree,
+        this._head ? await this._head.hash() : undefined,
       )
 
-      const setCommitResult = await this.storage.setCommit(commit, data)
+      const setCommitResult = await this.storage.setCommit(commit, changes)
       if (!setCommitResult.ok) return setCommitResult
 
-      this._head = commit
+      this._setHead(commit)
       return Result.ok(commit)
     })
   }
@@ -286,13 +299,12 @@ export class Versie<M extends MetaData> {
     | DeltizingError
   > {
     return Result.fromAsync(async () => {
+      const headHash = await this.headHash()
       // if commit is head just get commit data
-      if (this._head && hash.compare(this._head.hash)) {
-        const blobResult = await this.getCommitData(this._head.blob)
+      if (this._head && headHash && hash.compare(headHash)) {
+        const blobResult = await this.getCommitData(this._head.tree)
         if (!blobResult.ok) return blobResult
         const data = blobResult.value
-        if (data === null)
-          return Result.error(new BlobNotFoundError(this._head.blob))
         return Result.ok({ commit: this._head, data })
       }
 
@@ -301,12 +313,11 @@ export class Versie<M extends MetaData> {
       const commit = commitResult.value
       if (commit === null) return Result.error(new CommitNotFoundError(hash))
 
-      const blobResult = await this.getCommitData(commit.blob)
+      const blobResult = await this.getCommitData(commit.tree)
       if (!blobResult.ok) return blobResult
       const data = blobResult.value
-      if (data === null) return Result.error(new BlobNotFoundError(commit.blob))
 
-      this._head = commit
+      this._setHead(commit)
 
       return Result.ok({ commit, data })
     })

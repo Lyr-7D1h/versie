@@ -1,5 +1,6 @@
 import { AsyncResult, Result } from 'typescript-result'
 import { Bookmark, BookmarkJson } from './Bookmark'
+import { ChangeSet } from './ChangeSet'
 import {
   BlobHash,
   Commit,
@@ -7,18 +8,24 @@ import {
   CommitJson,
   MetaData,
   MetaJsonOf,
+  ParseMetadata,
+  commitSchema,
 } from './Commit'
 import { BlobCache, DeltizedBlob, Deltizer } from './Deltizer'
 import { Sha256Hash } from './Sha256Hash'
-import { JsonValue, Storage } from './Storage'
+import { JsonValue, Storage, StorageCommitData } from './Storage'
+import { Tree } from './Tree'
+import { ParseError } from './VersieStorage'
 
 export const COMMITS_STORE = 'commits'
 export const BLOB_STORE = 'blobs'
 export const BOOKMARKS_STORE = 'bookmarks'
 export type StoreName =
-  typeof COMMITS_STORE | typeof BLOB_STORE | typeof BOOKMARKS_STORE
+  | typeof COMMITS_STORE
+  | typeof BLOB_STORE
+  | typeof BOOKMARKS_STORE
 
-const VERSION = 1
+const VERSION = 2
 
 function unknownErrorMessage(error: unknown): string {
   if (error instanceof Error) return error.message
@@ -53,9 +60,12 @@ export class IndexDBStorageUpgradeError extends IndexDBStorageCreateBaseError {
 }
 
 export type IndexDBStorageCreateError =
-  IndexDBStorageOpenError | IndexDBStorageUpgradeError
+  | IndexDBStorageOpenError
+  | IndexDBStorageUpgradeError
 
 export type IndexDBStorageOptions<M extends MetaData> = {
+  /** Parse serialized commit metadata back into its typed in-memory representation */
+  parseMetadata: ParseMetadata<M>
   /**
    * Change how delta blobs are fetched, for reconstructing full blobs
    *
@@ -77,23 +87,28 @@ function migrations(oldVersion: number, db: IDBDatabase) {
     db.createObjectStore(BLOB_STORE)
 
     let os = db.createObjectStore(COMMITS_STORE)
-    os.createIndex('blob', 'blob')
-    os.createIndex('editorVersion', 'editorVersion')
-    os.createIndex('libraries', 'libraries')
     os.createIndex('parent', 'parent')
-    os.createIndex('author', 'author')
 
     os = db.createObjectStore(BOOKMARKS_STORE)
     os.createIndex('name', 'name')
     os.createIndex('commit', 'commit')
     os.createIndex('createdOn', 'createdOn')
+    return
+  }
+  if (oldVersion === 1) {
+    // v1 databases were written with the old commit format ({blob} instead of
+    // {data}) and there is no migration path — reject them instead of letting
+    // reads fail with parse errors later.
+    throw new Error(
+      'Storage version 1 is not supported: the v1 commit format cannot be migrated, version 2 is the only valid version',
+    )
   }
 }
 
 /** Entry point for fetching all data */
 export class IndexDBStorage<M extends MetaData> implements Storage<M> {
   static create<M extends MetaData>(
-    options?: IndexDBStorageOptions<M>,
+    options: IndexDBStorageOptions<M>,
   ): AsyncResult<
     { indexdb: IndexDBStorage<M>; persisted: boolean },
     IndexDBStorageCreateError
@@ -178,6 +193,7 @@ export class IndexDBStorage<M extends MetaData> implements Storage<M> {
           try {
             migrations(event.oldVersion, db)
           } catch (error) {
+            db.close()
             resolveOnce(Result.error(new IndexDBStorageUpgradeError(error)))
           }
         }
@@ -186,26 +202,44 @@ export class IndexDBStorage<M extends MetaData> implements Storage<M> {
   }
 
   readonly deltizer: Deltizer
+  private readonly parseMetadata: ParseMetadata<M>
   private constructor(
     private readonly db: IDBDatabase,
-    options?: IndexDBStorageOptions<M>,
+    options: IndexDBStorageOptions<M>,
   ) {
+    this.parseMetadata = options.parseMetadata
     const lookup =
-      options?.lookupDeltaBlob != null
+      options.lookupDeltaBlob != null
         ? (hash: BlobHash) => options.lookupDeltaBlob!(this, hash)
         : (hash: BlobHash) => this.get(BLOB_STORE, hash)
     this.deltizer = new Deltizer(
       lookup,
-      options?.maxDeltaChainCount,
-      options?.deltaCache,
+      options.maxDeltaChainCount,
+      options.deltaCache,
     )
   }
 
-  getCommit(hash: CommitHash): Promise<CommitJson<MetaJsonOf<M>> | null> {
-    return this.get(COMMITS_STORE, hash)
+  async getCommit(hash: CommitHash): Promise<Commit<M> | null> {
+    const json = await this.get(COMMITS_STORE, hash)
+    if (json === null) return null
+    return this.parseCommit(json)
   }
-  async getCommitData(hash: BlobHash): Promise<string | null> {
-    return this.deltizer.reconstruct(hash)
+  async getCommitData(tree: Tree): Promise<StorageCommitData> {
+    const data = []
+    for (const [key, hash] of tree) {
+      data.push(
+        (async () => {
+          return [key, await this.deltizer.reconstruct(hash)] as [
+            string,
+            string | null,
+          ]
+        })(),
+      )
+    }
+    return (await Promise.all(data)).reduce((a, [key, data]) => {
+      a.set(key, data)
+      return a
+    }, new Map<string, string | null>())
   }
   getBookmark(name: string): Promise<JsonValue | null> {
     return this.get(BOOKMARKS_STORE, name) as Promise<JsonValue | null>
@@ -213,10 +247,26 @@ export class IndexDBStorage<M extends MetaData> implements Storage<M> {
   getAllBookmarks(): Promise<BookmarkJson[]> {
     return this.getAll(BOOKMARKS_STORE) as unknown as Promise<BookmarkJson[]>
   }
-  getAllCommits(): Promise<CommitJson<MetaJsonOf<M>>[]> {
-    return this.getAll(COMMITS_STORE) as unknown as Promise<
-      CommitJson<MetaJsonOf<M>>[]
-    >
+  async getAllCommits(): Promise<Commit<M>[]> {
+    const jsons = await this.getAll(COMMITS_STORE)
+    return (jsons as unknown as CommitJson<MetaJsonOf<M>>[]).map((json) =>
+      this.parseCommit(json),
+    )
+  }
+
+  /** Reconstruct a `Commit` from its stored json shape */
+  private parseCommit(json: CommitJson<MetaJsonOf<M>>): Commit<M> {
+    const parsed = commitSchema.safeParse(json)
+    if (!parsed.success) throw new ParseError(parsed.error)
+
+    return new Commit(
+      parsed.data.createdOn,
+      parsed.data.metadata === undefined
+        ? undefined
+        : this.parseMetadata(parsed.data.metadata as MetaJsonOf<M>),
+      new Tree(Object.entries(parsed.data.data)),
+      parsed.data.parent,
+    )
   }
 
   removeBookmark(id: string): Promise<void> {
@@ -225,25 +275,63 @@ export class IndexDBStorage<M extends MetaData> implements Storage<M> {
   setBookmark(bookmark: Bookmark): Promise<void> {
     return this.add(BOOKMARKS_STORE, bookmark.name, bookmark.toJson())
   }
+
   /** Construct and store a `DeltizedBlob` for a given commit and full data  */
-  async setCommit(commit: Commit<M>, data: string): Promise<void> {
-    let parentBlobHash: BlobHash | undefined
+  async setCommit(commit: Commit<M>, data: ChangeSet): Promise<void> {
+    let parentCommit: null | Commit<M> = null
     if (commit.parent) {
-      const parentCommit = await this.getCommit(commit.parent)
-      if (
-        parentCommit !== null &&
-        typeof parentCommit === 'object' &&
-        !Array.isArray(parentCommit) &&
-        typeof parentCommit['blob'] === 'string'
-      ) {
-        parentBlobHash = Sha256Hash.fromHex(parentCommit['blob']) as BlobHash
-      }
+      parentCommit = await this.getCommit(commit.parent)
+      if (parentCommit === null) throw Error("Parent commit doesn't exist")
     }
-    // TODO(perf): set most recently used non deltized leaf commit blob in delta cache.
-    // To prevent reconstructing on every new commit when there you just did a commit
-    const { data: bytes } = await this.deltizer.construct(data, parentBlobHash)
+
+    // TODO(perf): set most recently used non deltized leaf commit blob in delta cache. To prevent reconstructing on every new commit when there you just did a commit
+    const blobs: [BlobHash, DeltizedBlob][] = await Promise.all(
+      (await data.dirty())
+        .map(
+          ([path, hash, data]): [
+            string,
+            BlobHash,
+            string,
+            BlobHash | undefined,
+          ] => [
+            path,
+            hash,
+            data,
+            parentCommit != null ? parentCommit.tree.get(path) : undefined,
+          ],
+        )
+        .filter(
+          ([_, hash, __, parent]) =>
+            typeof parent === 'undefined' || !parent.compare(hash),
+        )
+        .map(async ([_, hash, data, parent]) => {
+          const { data: bytes } = await this.deltizer.construct(data, parent)
+          return [hash, bytes]
+        }),
+    )
+
+    const commitHash = await commit.hash()
     const trans = this.db.transaction([COMMITS_STORE, BLOB_STORE], 'readwrite')
     await new Promise<void>((resolve, reject) => {
+      const store = (storeName: StoreName, value: unknown, key: Sha256Hash) => {
+        const store = trans.objectStore(storeName)
+        const req = store.add(value, key)
+        req.onerror = (event) => {
+          // https://www.w3.org/TR/IndexedDB/#ref-for-dom-idbobjectstore-add - duplicate key => ConstraintError
+          if (isConstraintError(req.error)) {
+            event.preventDefault()
+            event.stopPropagation()
+            return
+          }
+          const err =
+            trans.error ?? (event.target as IDBRequest | undefined)?.error
+          reject(
+            new Error(
+              `Failed to add to ${storeName}: ${err?.message ?? 'unknown error'}`,
+            ),
+          )
+        }
+      }
       trans.oncomplete = () => {
         resolve()
       }
@@ -264,37 +352,9 @@ export class IndexDBStorage<M extends MetaData> implements Storage<M> {
           ),
         )
       }
-
-      const commitsStore = trans.objectStore(COMMITS_STORE)
-      const commitReq = commitsStore.add(commit.toJson(), commit.hash)
-      commitReq.onerror = (event) => {
-        // https://www.w3.org/TR/IndexedDB/#ref-for-dom-idbobjectstore-add - duplicate key => ConstraintError
-        if (isConstraintError(commitReq.error)) {
-          event.preventDefault()
-          event.stopPropagation()
-          return
-        }
-        const err =
-          trans.error ?? (event.target as IDBRequest | undefined)?.error
-        reject(
-          new Error(`Failed to add commit: ${err?.message ?? 'unknown error'}`),
-        )
-      }
-
-      const blobsStore = trans.objectStore(BLOB_STORE)
-      const blobReq = blobsStore.add(bytes, commit.blob)
-      blobReq.onerror = (event) => {
-        // https://www.w3.org/TR/IndexedDB/#ref-for-dom-idbobjectstore-add - duplicate key => ConstraintError
-        if (isConstraintError(blobReq.error)) {
-          event.preventDefault()
-          event.stopPropagation()
-          return
-        }
-        const err =
-          trans.error ?? (event.target as IDBRequest | undefined)?.error
-        reject(
-          new Error(`Failed to add blob: ${err?.message ?? 'unknown error'}`),
-        )
+      store('commits', commit.toJson(), commitHash)
+      for (const [hash, bytes] of blobs) {
+        store('blobs', bytes, hash)
       }
     })
   }
