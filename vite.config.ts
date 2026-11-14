@@ -6,7 +6,7 @@ export default defineConfig({
   plugins: [dts({ bundleTypes: true })],
   build: {
     lib: {
-      entry: resolve(__dirname, 'src/index.ts'),
+      entry: resolve(import.meta.dirname, 'src/index.ts'),
       name: 'versie',
       formats: ['es', 'cjs'],
       fileName: (format) => `versie.${format === 'es' ? 'mjs' : 'cjs'}`,

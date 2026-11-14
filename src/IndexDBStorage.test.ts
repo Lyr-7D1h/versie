@@ -107,7 +107,7 @@ describe('IndexDBStorage export', () => {
     const { storage, commit } = await createFilledStorage()
     const exported = await storage.export()
 
-    const commitEntry = exported.commits[0]!
+    const commitEntry = exported.commits![0]!
     expect(typeof commitEntry.key).toBe('string')
     // Should not have '=' padding
     expect(commitEntry.key).not.toContain('=')
@@ -120,7 +120,7 @@ describe('IndexDBStorage export', () => {
     const { storage } = await createFilledStorage()
     const exported = await storage.export()
 
-    const blobEntry = exported.blobs[0]!
+    const blobEntry = exported.blobs![0]!
     expect(typeof blobEntry.value).toBe('string')
     // Should be valid base64
     expect(() => atob(blobEntry.value as string)).not.toThrow()
@@ -130,7 +130,7 @@ describe('IndexDBStorage export', () => {
     const { storage, bookmark } = await createFilledStorage()
     const exported = await storage.export()
 
-    const bookmarkEntry = exported.bookmarks[0]!
+    const bookmarkEntry = exported.bookmarks![0]!
     expect(bookmarkEntry.key).toBe(bookmark.name)
   })
 })

@@ -1,6 +1,8 @@
 {
   "$schema": "https://json.schemastore.org/tsconfig",
 
+  "include": ["src"],
+
   "compilerOptions": {
     "sourceMap": true,
     "inlineSources": true,
@@ -12,6 +14,8 @@
     "target": "ESNext",
 
     "moduleResolution": "bundler",
+
+    "rootDir": "./src",
 
     "lib": ["es2020", "DOM"],
 

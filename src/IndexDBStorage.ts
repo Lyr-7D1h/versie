@@ -16,9 +16,7 @@ export const COMMITS_STORE = 'commits'
 export const BLOB_STORE = 'blobs'
 export const BOOKMARKS_STORE = 'bookmarks'
 export type StoreName =
-  | typeof COMMITS_STORE
-  | typeof BLOB_STORE
-  | typeof BOOKMARKS_STORE
+  typeof COMMITS_STORE | typeof BLOB_STORE | typeof BOOKMARKS_STORE
 
 const VERSION = 1
 
@@ -55,8 +53,7 @@ export class IndexDBStorageUpgradeError extends IndexDBStorageCreateBaseError {
 }
 
 export type IndexDBStorageCreateError =
-  | IndexDBStorageOpenError
-  | IndexDBStorageUpgradeError
+  IndexDBStorageOpenError | IndexDBStorageUpgradeError
 
 export type IndexDBStorageOptions<M extends MetaData> = {
   /**
@@ -481,13 +478,18 @@ export class IndexDBStorage<M extends MetaData> implements Storage<M> {
         )
       }
 
-      const commitsStore = trans.objectStore(COMMITS_STORE)
-      const blobsStore = trans.objectStore(BLOB_STORE)
-      const bookmarksStore = trans.objectStore(BOOKMARKS_STORE)
-
-      writeEntries(commitsStore, data.commits, true, false, reject)
-      writeEntries(blobsStore, data.blobs, true, true, reject)
-      writeEntries(bookmarksStore, data.bookmarks, false, false, reject)
+      if (data.commits) {
+        const commitsStore = trans.objectStore(COMMITS_STORE)
+        writeEntries(commitsStore, data.commits, true, false, reject)
+      }
+      if (data.bookmarks) {
+        const bookmarksStore = trans.objectStore(BOOKMARKS_STORE)
+        writeEntries(bookmarksStore, data.bookmarks, false, false, reject)
+      }
+      if (data.blobs) {
+        const blobsStore = trans.objectStore(BLOB_STORE)
+        writeEntries(blobsStore, data.blobs, true, true, reject)
+      }
     })
   }
 
@@ -496,9 +498,16 @@ export class IndexDBStorage<M extends MetaData> implements Storage<M> {
    *
    * NOTE: Skips inner validation due to performance overhead
    * */
-  async export(): Promise<IndexdbImport> {
-    const [commits, blobs, bookmarks] = await Promise.all(
-      [COMMITS_STORE, BLOB_STORE, BOOKMARKS_STORE].map((storeName) => {
+  async export(
+    opts: ExportOptions = { commits: true, blobs: true, bookmarks: true },
+  ): Promise<IndexdbImport> {
+    const stores = []
+    stores.push(opts.commits ? COMMITS_STORE : null)
+    stores.push(opts.bookmarks ? BOOKMARKS_STORE : null)
+    stores.push(opts.blobs ? BLOB_STORE : null)
+    const [commits, bookmarks, blobs] = await Promise.all(
+      stores.map((storeName) => {
+        if (storeName === null) return Promise.resolve()
         const t = this.db.transaction(storeName, 'readonly')
         return new Promise<Array<{ key: string; value: JsonValue }>>(
           (resolve, reject) => {
@@ -540,7 +549,7 @@ export class IndexDBStorage<M extends MetaData> implements Storage<M> {
                 results.push({
                   key: keyStr,
                   value: isBinaryValueStore
-                    ? (dataToString(cursor.value as Uint8Array) as JsonValue)
+                    ? dataToString(cursor.value as Uint8Array)
                     : (cursor.value as JsonValue),
                 })
                 cursor.continue()
@@ -586,10 +595,16 @@ function dataFromString(value: string): Uint8Array {
   return bytes
 }
 
+export interface ExportOptions {
+  bookmarks?: boolean
+  commits?: boolean
+  blobs?: boolean
+}
+
 /** A generic type for importing and exporting data */
 export interface IndexdbImport {
   version: number
-  bookmarks: Array<{ key: string; value: JsonValue }>
-  commits: Array<{ key: string; value: JsonValue }>
-  blobs: Array<{ key: string; value: JsonValue }>
+  bookmarks?: Array<{ key: string; value: JsonValue }>
+  commits?: Array<{ key: string; value: JsonValue }>
+  blobs?: Array<{ key: string; value: JsonValue }>
 }
